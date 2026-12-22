@@ -59,6 +59,7 @@ class Cfg:
         self.news_close_min = env_f("NEWS_CLOSE_MIN", 15)
         self.news_close_mode = (env("NEWS_CLOSE_MODE", "all") or "all").lower()  # all | profit | off
         self.loc_mode = (env("ENTRY_LOC", "off") or "off").lower()  # off | swing | reject | both
+        self.silent_idle = (env("SILENT_IDLE", "yes") or "yes").lower() == "yes"  # ข้อความ "ไม่เข้า/รอผล" ส่งแบบเงียบ
         self.use_headlines = (env("USE_HEADLINES", "yes") or "yes").lower() == "yes"
         self.live_ok = (env("LIVE_CONFIRMED", "") or "").lower() == "yes"
         self.token = env("METAAPI_TOKEN")
@@ -123,14 +124,16 @@ class TG:
         self.chat = chat
         self.base = "https://api.telegram.org/bot%s" % token if token else None
 
-    def send(self, text):
-        print("[TG]", text.replace("\n", " | ")[:300])
+    def send(self, text, silent=False):
+        """silent=True ส่งแบบเงียบ (ไม่มีเสียง/สั่นเตือน) ข้อความยังเข้าแชทตามปกติ"""
+        print("[TG%s]" % (" เงียบ" if silent else ""), text.replace("\n", " | ")[:300])
         if not self.base or not self.chat:
             return
         for i in range(0, len(text), 3800):
             try:
                 http("POST", self.base + "/sendMessage",
-                     body={"chat_id": self.chat, "text": text[i:i + 3800]}, retries=1)
+                     body={"chat_id": self.chat, "text": text[i:i + 3800],
+                           "disable_notification": bool(silent)}, retries=1)
             except Exception as e:
                 print("ส่ง Telegram ไม่สำเร็จ:", str(e)[:200])
 
@@ -941,13 +944,14 @@ class Reporter:
         self.tg.send(text)
 
     def idle(self, now, text):
+        quiet = self.cfg.silent_idle
         if self.cfg.report_mode == "every":
-            self.tg.send(text)
+            self.tg.send(text, silent=quiet)
             return
         last = float(self.db.sget("last_idle_report", "0"))
         if time.time() - last >= 3600:
             self.db.sset("last_idle_report", str(time.time()))
-            self.tg.send("🕐 สรุปรายชั่วโมง\n" + text)
+            self.tg.send("🕐 สรุปรายชั่วโมง\n" + text, silent=quiet)
 
 
 # ----------------------------------------------------------------------------
@@ -2366,7 +2370,7 @@ def selftest():
         def __init__(self):
             self.out = []
 
-        def send(self, text):
+        def send(self, text, silent=False):
             self.out.append(text)
 
     px_state = {"p": 2000.0}
@@ -2418,6 +2422,17 @@ def selftest():
         for t in trs:
             assert math.isfinite(t["r"]) and "i" in t, (pname, t)
     assert sweep_line("x", [], 0)[0].startswith("• x")
+    # ส่งแบบเงียบ
+    global http
+    _h, sent_ = http, []
+    http = lambda method, url, headers=None, body=None, timeout=25, retries=2: sent_.append(body) or {}
+    try:
+        tt = TG("tok", "1")
+        tt.send("a", silent=True)
+        tt.send("b")
+    finally:
+        http = _h
+    assert sent_[0]["disable_notification"] is True and sent_[1]["disable_notification"] is False, sent_
     # ตำแหน่งเข้า
     am = {"close": 100.0, "atr": 1.0, "pv_hi": 100.5, "pv_lo": 95.0, "leg_hi": 104.0, "leg_lo": 96.0, "down_leg": True,
           "last": [[99.5, 100.6, 99.4, 99.6]] * 6}
