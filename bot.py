@@ -14,6 +14,7 @@ AI Gold Bot (XAUUSD) - ไฟล์เดียวจบ ใช้แค่ไ�
 """
 import os
 import sys
+import bisect
 import json
 import math
 import time
@@ -512,6 +513,43 @@ def news_events(db, now):
     except Exception as e:
         print("อ่านข่าวไม่ได้:", str(e)[:120])
     return out
+
+
+NEWS_HI = ("fomc", "cpi", "nfp", "ppi", "pce", "gdp", "retail")
+NEWS_TIME_ET = {"fomc": (14, 0), "cpi": (8, 30), "nfp": (8, 30), "ppi": (8, 30), "pce": (8, 30), "gdp": (8, 30),
+                "retail": (8, 30)}
+
+
+def et_to_utc(d, hh, mm):
+    """เวลานิวยอร์ก (มีเวลาออมแสง: อาทิตย์ที่ 2 ของ มี.ค. ถึงอาทิตย์แรกของ พ.ย.) -> UTC"""
+    def nth_sunday(y, mo, n):
+        first = datetime(y, mo, 1)
+        return 1 + (6 - first.weekday()) % 7 + 7 * (n - 1)
+    s = datetime(d.year, 3, nth_sunday(d.year, 3, 2), 7, 0)   # 02:00 EST = 07:00 UTC
+    e = datetime(d.year, 11, nth_sunday(d.year, 11, 1), 6, 0)  # 02:00 EDT = 06:00 UTC
+    local = datetime(d.year, d.month, d.day, hh, mm)
+    off = 4 if s <= local + timedelta(hours=5) < e else 5
+    return (local + timedelta(hours=off)).replace(tzinfo=UTC)
+
+
+def load_news_history(path=None, codes=NEWS_HI):
+    """อ่านปฏิทินข่าวย้อนหลัง (ไฟล์ news_history.csv: คอลัมน์ event_date,event_code) -> [เวลา UTC] เรียงแล้ว"""
+    import csv
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_history.csv")
+    out = set()
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                code = (r.get("event_code") or "").strip().lower()
+                if code in codes and code in NEWS_TIME_ET:
+                    y, mo, d = [int(x) for x in r["event_date"].split("-")]
+                    out.add(et_to_utc(datetime(y, mo, d), *NEWS_TIME_ET[code]))
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        print("อ่านปฏิทินข่าวย้อนหลังไม่ได้:", str(e)[:120])
+        return []
+    return sorted(out)
 
 
 def news_block(db, now, before_min, after_min=None):
@@ -1786,7 +1824,8 @@ def step_trade(st, bar, m, mom_against=False, atr1h=None):
     return None
 
 
-def bt_sim(side, entry, sl, tp, c5, j0, close5, close_weekend=True, max_bars=1380, m=None, an5=None, atr1h=None):
+def bt_sim(side, entry, sl, tp, c5, j0, close5, close_weekend=True, max_bars=1380, m=None, an5=None, atr1h=None,
+           evs=None, close_min=15):
     """จำลองไม้ตั้งแต่แท่ง j0 ตามโปรไฟล์ m (an5(j) = ผลวิเคราะห์ 5 นาที ณ แท่ง j ใช้กับกฎโมเมนตัม)"""
     m = m or PROFILES["base"]
     st = {"side": side, "entry": entry, "R": abs(entry - sl), "sl0": sl, "sl": sl, "tp": tp}
@@ -1798,6 +1837,10 @@ def bt_sim(side, entry, sl, tp, c5, j0, close5, close_weekend=True, max_bars=138
         if res:
             return j, res[0], res[1]
         t = close5[j]
+        if evs:
+            k = bisect.bisect_left(evs, t)
+            if k < len(evs) and (evs[k] - t).total_seconds() <= close_min * 60:
+                return j, c5[j]["close"], "ปิดก่อนข่าว"
         if close_weekend and t.weekday() == 4 and t.hour * 60 + t.minute >= 20 * 60 + 30:
             return j, c5[j]["close"], "ปิดก่อนสุดสัปดาห์"
         if j - j0 >= max_bars:
@@ -1819,8 +1862,7 @@ class BT:
             cache[idx] = analyze(cs[max(0, idx - 199):idx + 1])
         return cache[idx]
 
-    def run(self, use_d1=True, rr=1.5, spread=0.3, sl_min=1.0, sl_max=2.5, close_weekend=True, prof=None, loc="off"):
-        import bisect
+    def run(self, use_d1=True, rr=1.5, spread=0.3, sl_min=1.0, sl_max=2.5, close_weekend=True, prof=None, loc="off", evs=None, nb=60, na=20, nc=15):
         m = prof or PROFILES["base"]
         trades = []
         c5, n = self.c5, len(self.c5)
@@ -1832,6 +1874,11 @@ class BT:
             if (not ok) or (close_weekend and now.weekday() == 4 and now.hour * 60 + now.minute >= 20 * 60 + 30):
                 i += 1
                 continue
+            if evs:
+                k = bisect.bisect_left(evs, now - timedelta(minutes=na))
+                if k < len(evs) and (evs[k] - now).total_seconds() <= nb * 60:
+                    i += 1
+                    continue
             hi = bisect.bisect_right(self.hclose, now) - 1
             di = bisect.bisect_right(self.dclose, now) - 1
             if hi < 199 or di < 199:
@@ -1859,7 +1906,7 @@ class BT:
                 continue
             tp = lv[0]
             sl = entry - sl_dist if side == "BUY" else entry + sl_dist
-            j, px, why = bt_sim(side, entry, sl, tp, c5, i + 1, self.close5, close_weekend, 1380, m, an5, atr1h)
+            j, px, why = bt_sim(side, entry, sl, tp, c5, i + 1, self.close5, close_weekend, 1380, m, an5, atr1h, evs, nc)
             pnl = (px - entry) if side == "BUY" else (entry - px)
             trades.append({"i": i + 1, "entry_time": c5[i + 1]["time"], "side": side, "entry": round(entry, 2),
                            "sl": round(sl, 2), "tp": round(tp, 2), "exit_time": c5[j]["time"], "exit": round(px, 2),
@@ -1967,6 +2014,33 @@ def sweep_line(name, trades, split_i):
         "✅" if ok else "•", name, s["sum"], s["avg"], ("%.2f" % s["pf"]) if s["pf"] else "-", s["dd"], f(s1), f(s2)), ok
 
 
+def news_sweep(bt, cfg, spread, split_i, rows):
+    """เทียบ: ไม่สนข่าว / บล็อกเข้า+ปิดก่อนข่าว (ข่าวหลักทั้งหมด) / เฉพาะ FOMC-CPI-NFP และดูไม้ที่ค้างคาข่าว"""
+    ev_all = load_news_history()
+    if not ev_all:
+        return ["(ไม่พบไฟล์ news_history.csv ใน repo จึงข้ามการทดสอบข่าว)"]
+    ev3 = load_news_history(codes=("fomc", "cpi", "nfp"))
+    lines = []
+    for pn in ("base", "mom"):
+        prof = PROFILES[pn]
+        base = bt.run(True, cfg.min_rr, spread, prof=prof)
+        for tag, evs in (("ไม่สนข่าว", None), ("กันข่าวหลักทั้งหมด", ev_all), ("กันเฉพาะ FOMC/CPI/NFP", ev3)):
+            tr = base if evs is None else bt.run(True, cfg.min_rr, spread, prof=prof, evs=evs)
+            line, _ok = sweep_line("%s | %s" % (pn, tag), tr, split_i)
+            lines.append(line)
+            rows += [("%s+news:%s" % (pn, tag), t) for t in tr]
+        # ไม้ (ตอนไม่สนข่าว) ที่ถือคาบเกี่ยวข่าวแรง เทียบไม้อื่น
+        span, rest = [], []
+        for t in base:
+            a_, b_ = _pt(t["entry_time"]), _pt(t["exit_time"])
+            k = bisect.bisect_left(ev_all, a_)
+            (span if k < len(ev_all) and ev_all[k] <= b_ else rest).append(t["r"])
+        avg = lambda x: (sum(x) / len(x)) if x else 0.0
+        lines.append("   ↳ %s ตอนไม่สนข่าว: ไม้ที่ถือคาบเกี่ยวข่าว %d ไม้ เฉลี่ย %+.2fR | ไม้อื่น %d ไม้ เฉลี่ย %+.2fR" % (
+            pn, len(span), avg(span), len(rest), avg(rest)))
+    return lines
+
+
 def run_sweep(days=120, spread=0.30):
     """เทียบโปรไฟล์จัดการไม้ทุกแบบบนข้อมูลชุดเดียวกัน แบ่งช่วงแรก 60% / ช่วงหลัง 40% กันหลอกตัวเอง"""
     cfg = Cfg()
@@ -2007,6 +2081,7 @@ def run_sweep(days=120, spread=0.30):
             rows += [("%s+%s" % (pn, lm), t) for t in tr]
             if ok and lm != "off":
                 good.append("%s (ENTRY_LOC=%s)" % (pn, lm))
+    news_lines = news_sweep(bt, cfg, spread, split_i, rows)
     try:
         import csv
         with open("backtest_trades.csv", "w", newline="", encoding="utf-8") as f:
@@ -2031,6 +2106,11 @@ def run_sweep(days=120, spread=0.30):
             + "\n".join(loc_lines) + "\n\nดูว่าไม้ลดลงเท่าไร และเฉลี่ย R/PF ดีขึ้นทั้งสองช่วงไหม ถ้าไม่ดีขึ้นอย่างชัดเจน ให้คงเป็น off")
     print(txt2)
     tg.send(txt2)
+    txt3 = ("📰 Sweep ข่าว: บล็อกเข้าไม้ 60 นาทีก่อน/20 นาทีหลังข่าว และปิดไม้ 15 นาทีก่อนข่าว\n"
+            "(ปฏิทินข่าวตามเวลาธรรมเนียม ไม่ใช่เวลาที่ยืนยันแล้ว / ไม่รวมข่าวฉับพลันและ AI)\n\n"
+            + "\n".join(news_lines))
+    print(txt3)
+    tg.send(txt3)
 
 
 def check(cfg, db, tg, meta, now):
@@ -2422,6 +2502,27 @@ def selftest():
         for t in trs:
             assert math.isfinite(t["r"]) and "i" in t, (pname, t)
     assert sweep_line("x", [], 0)[0].startswith("• x")
+    # ปฏิทินข่าวย้อนหลัง
+    assert et_to_utc(datetime(2026, 7, 15), 8, 30) == datetime(2026, 7, 15, 12, 30, tzinfo=UTC)   # EDT
+    assert et_to_utc(datetime(2026, 12, 9), 14, 0) == datetime(2026, 12, 9, 19, 0, tzinfo=UTC)    # EST
+    assert et_to_utc(datetime(2026, 3, 9), 8, 30) == datetime(2026, 3, 9, 12, 30, tzinfo=UTC)     # หลังเปลี่ยน 8 มี.ค.
+    assert et_to_utc(datetime(2026, 3, 6), 8, 30) == datetime(2026, 3, 6, 13, 30, tzinfo=UTC)
+    assert et_to_utc(datetime(2026, 11, 2), 8, 30) == datetime(2026, 11, 2, 13, 30, tzinfo=UTC)   # ก่อนเปลี่ยน 1 พ.ย.
+    with tempfile.TemporaryDirectory() as td:
+        pth = os.path.join(td, "n.csv")
+        open(pth, "w").write("event_date,event_code,x\n2026-12-10,cpi,a\n2026-12-10,cpi,dup\n2026-12-09,fomc,b\n2026-12-11,claims,c\n")
+        evs_ = load_news_history(pth)
+        assert evs_ == [datetime(2026, 12, 9, 19, 0, tzinfo=UTC), datetime(2026, 12, 10, 13, 30, tzinfo=UTC)], evs_
+        assert load_news_history(os.path.join(td, "none.csv")) == []
+    evs_t = [c_ for c_ in [_pt(bt.c5[300]["time"]) + timedelta(minutes=5 * 40)]]
+    n_all = len(bt.run(True, 1.5, 0.3))
+    t_news = bt.run(True, 1.5, 0.3, evs=evs_t)
+    for t in t_news:   # ไม่มีไม้เข้าในช่วง 60 นาทีก่อน - 20 นาทีหลังข่าว
+        te = _pt(t["entry_time"])
+        assert not (evs_t[0] - timedelta(minutes=60) <= te <= evs_t[0] + timedelta(minutes=20)), t
+    assert 0 < len(t_news) <= n_all
+    assert os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_history.csv"))
+    assert len(load_news_history()) > 50
     # ส่งแบบเงียบ
     global http
     _h, sent_ = http, []
