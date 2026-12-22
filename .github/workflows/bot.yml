@@ -47,6 +47,7 @@ jobs:
           NEWS_CLOSE_MODE: ${{ secrets.NEWS_CLOSE_MODE }}
           USE_HEADLINES: ${{ secrets.USE_HEADLINES }}
           ENTRY_LOC: ${{ secrets.ENTRY_LOC }}
+          SILENT_IDLE: ${{ secrets.SILENT_IDLE }}
           LIVE_CONFIRMED: ${{ secrets.LIVE_CONFIRMED }}
           METAAPI_TOKEN: ${{ secrets.METAAPI_TOKEN }}
           METAAPI_ACCOUNT_ID_DEMO: ${{ secrets.METAAPI_ACCOUNT_ID_DEMO }}
