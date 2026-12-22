@@ -211,6 +211,9 @@ class DB:
             ts_close TEXT, profit REAL, close_reason TEXT);
         CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, role TEXT, text TEXT);
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS shadow(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_open TEXT, side TEXT, entry REAL,
+            sl0 REAL, sl REAL, tp REAL, ai TEXT, loc_swing INTEGER, loc_reject INTEGER, loc_both INTEGER,
+            status TEXT, ts_close TEXT, r REAL, reason TEXT);
         """)
         self.con.commit()
 
@@ -995,7 +998,7 @@ class Reporter:
 # ----------------------------------------------------------------------------
 # แชท Telegram
 # ----------------------------------------------------------------------------
-HELP = ("คำสั่ง:\n/status สถานะพอร์ต\n/why เหตุผลการตัดสินใจล่าสุด\n/stats สถิติ\n/stop หยุดเปิดไม้ใหม่\n"
+HELP = ("คำสั่ง:\n/status สถานะพอร์ต\n/why เหตุผลการตัดสินใจล่าสุด\n/stats สถิติ\n/shadow เทียบกฎล้วนกับ AI (ไม้เงา)\n/stop หยุดเปิดไม้ใหม่\n"
         "/resume เปิดใหม่\n/closeall ปิดทุกไม้ (ต้อง /yes ยืนยัน)\n\nหรือพิมพ์คุยปกติได้เลย เช่น 'ทำไมไม้เมื่อวานแพ้' "
         "(บอทตอบรอบละครั้ง อาจช้าได้ถึง ~5 นาที)")
 
@@ -1091,7 +1094,9 @@ def handle_telegram(cfg, db, tg, meta, now):
             elif cmd == "/why":
                 reply = why_text(db)
             elif cmd == "/stats":
-                reply = stats_text(db, cfg.mode)
+                reply = stats_text(db, cfg.mode) + ("\n\n" + shadow_text(db) if cfg.mode == "signal" else "")
+            elif cmd == "/shadow":
+                reply = shadow_text(db)
             elif cmd == "/stop":
                 db.sset("paused", "1")
                 reply = "⏸️ หยุดเปิดไม้ใหม่แล้ว (ไม้ที่เปิดอยู่ยังมี SL/TP คุมอยู่) พิมพ์ /resume เพื่อเริ่มใหม่"
@@ -1506,6 +1511,109 @@ def sim_paper(db, send, cs5, a1h, now, m=None, soon=None, price=None, close_mode
                     "\n(ข้อนี้ปิดเพราะโมเมนตัมกลับทิศ ถ้าถืออยู่ให้ปิดเองในแอป)" if "โมเมนตัม" in reason else ""))
 
 
+def shadow_levels(side, entry, a, m, rr):
+    """SL/TP ของไม้เงา (กฎล้วน) สูตรเดียวกับ backtest"""
+    a5, ah = a["5m"], a["1h"]
+    atr5, atr1h = a5["atr"], ah["atr"]
+    if not atr5:
+        return None
+    struct = entry - (a5["low20"] - 0.2 * atr5) if side == "BUY" else (a5["high20"] + 0.2 * atr5) - entry
+    sl_dist = min(max(struct, 1.0 * atr5), 2.5 * atr5)
+    if atr1h:
+        sl_dist = min(sl_dist, 2.5 * atr1h)
+    lv = profile_levels(m, side, entry, sl_dist, atr1h, rr)
+    if lv is None:
+        return None
+    return (entry - sl_dist if side == "BUY" else entry + sl_dist), lv[0]
+
+
+def open_shadow(db, now, side, price, a, m, rr, tag):
+    """จดไม้เงา 'กฎล้วน' (ไม่สน AI/ข่าว) ทุกครั้งที่โค้ดเจอจังหวะ ทีละไม้ พร้อมผลตรวจตำแหน่งเข้า 3 แบบ
+    ใช้เทียบทีหลังว่า AI และตัวกรองตำแหน่งช่วยหรือไม่ คืน id หรือ None (มีไม้เงาค้างอยู่/คำนวณไม่ได้)"""
+    if db.con.execute("SELECT 1 FROM shadow WHERE status='open'").fetchone():
+        return None
+    lv = shadow_levels(side, price, a, m, rr)
+    if lv is None:
+        return None
+    sl, tp = lv
+    f = lambda mode: 1 if location_ok(mode, side, a)[0] else 0
+    cur = db.con.execute("INSERT INTO shadow(ts_open,side,entry,sl0,sl,tp,ai,loc_swing,loc_reject,loc_both,status) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?,'open')",
+                         (now.isoformat(), side, price, sl, sl, tp, tag, f("swing"), f("reject"), f("both")))
+    db.con.commit()
+    return cur.lastrowid
+
+
+def shadow_tag(db, sid, tag):
+    if sid:
+        db.con.execute("UPDATE shadow SET ai=? WHERE id=?", (tag, sid))
+        db.con.commit()
+
+
+def sim_shadow(db, cs5, a1h, now, m):
+    """จำลองไม้เงาด้วยแท่ง 5 นาที (ไม่ส่งข้อความ)"""
+    atr1h = a1h["atr"] if a1h else None
+    for t in db.con.execute("SELECT * FROM shadow WHERE status='open'").fetchall():
+        side, entry = t["side"], float(t["entry"])
+        R = abs(entry - float(t["sl0"]))
+        if R <= 0:
+            continue
+        st = {"side": side, "entry": entry, "R": R, "sl0": float(t["sl0"]), "sl": float(t["sl"]), "tp": float(t["tp"])}
+        t_open = _pt(t["ts_open"])
+        key = "shsim_%d" % t["id"]
+        last = db.sget(key)
+        last_dt = _pt(last) if last else None
+        px, reason = None, ""
+        for k, c in enumerate(cs5):
+            stt = _pt(c["time"])
+            if stt < t_open or (last_dt and stt <= last_dt):
+                continue
+            mom = mom_flag(side, analyze(cs5[max(0, k - 199):k + 1])) if m.mom_r else False
+            res = step_trade(st, c, m, mom, atr1h)
+            if res:
+                px, reason = res
+                break
+            db.sset(key, c["time"])
+        if px is None and cs5 and (now - t_open) > timedelta(days=5):
+            px, reason = float(cs5[-1]["close"]), "หมดเวลาถือ 5 วัน"
+        if px is not None:
+            pnl = (px - entry) if side == "BUY" else (entry - px)
+            db.con.execute("UPDATE shadow SET status='closed', ts_close=?, r=?, reason=?, sl=? WHERE id=?",
+                           (now.isoformat(), pnl / R, reason, st["sl"], t["id"]))
+            db.con.commit()
+
+
+def shadow_text(db):
+    rows = db.con.execute("SELECT * FROM shadow WHERE status='closed'").fetchall()
+    n_open = db.con.execute("SELECT COUNT(*) FROM shadow WHERE status='open'").fetchone()[0]
+    if not rows:
+        return "🔬 ไม้เงา (กฎล้วน เทียบ AI/ตำแหน่งเข้า): ยังไม่มีไม้ที่ปิด (ค้างอยู่ %d)" % n_open
+
+    def g(name, sel):
+        x = [r["r"] for r in rows if sel(r)]
+        if not x:
+            return "• %s: -" % name
+        w = sum(1 for v in x if v > 0)
+        return "• %s: %d ไม้ ชนะ %.0f%% เฉลี่ย %+.2fR รวม %+.1fR" % (name, len(x), w * 100.0 / len(x), sum(x) / len(x), sum(x))
+
+    L = ["🔬 ไม้เงา: จำลองทุกจังหวะที่โค้ดเจอ (ไม่สน AI/ข่าว) ปิดแล้ว %d ไม้ ค้าง %d" % (len(rows), n_open),
+         g("กฎล้วนทั้งหมด", lambda r: True),
+         "— แยกตามที่ AI ตัดสิน ตอนจังหวะนั้น —",
+         g("AI อนุมัติ (แจ้งสัญญาณ)", lambda r: r["ai"] == "APPROVE"),
+         g("AI ปัดตก (WAIT)", lambda r: r["ai"] == "WAIT"),
+         g("ผ่าน AI แต่ Risk Guard ปัดตก", lambda r: r["ai"] == "guard"),
+         g("ถูกบล็อก (ข่าว/หยุดบอท/เพดานขาดทุน)", lambda r: r["ai"] == "blocked"),
+         g("ไม่ได้ถาม AI (มีไม้ค้าง/AI ใช้ไม่ได้)", lambda r: r["ai"] in ("busy", "error", "n/a", "no-setup")),
+         "— แยกตามตำแหน่งเข้า (ถ้าเปิดตัวกรองนี้) —",
+         g("reject ผ่าน", lambda r: r["loc_reject"] == 1),
+         g("reject ไม่ผ่าน", lambda r: r["loc_reject"] == 0),
+         g("swing ผ่าน", lambda r: r["loc_swing"] == 1),
+         g("swing+reject ผ่านทั้งคู่", lambda r: r["loc_both"] == 1)]
+    if len(rows) < 30:
+        L.append("(ตัวอย่างยังน้อยกว่า 30 ไม้ อย่าเพิ่งสรุปอะไรจากตัวเลขนี้)")
+    return "\n".join(L)
+
+
 def paper_status(cfg, db):
     lines = ["โหมด: สัญญาณ (ฟรี ไม่ส่งออเดอร์จริง) | หยุดแจ้งสัญญาณ: %s" % ("ใช่" if db.sget("paused") == "1" else "ไม่")]
     for t in db.open_trades():
@@ -1541,6 +1649,14 @@ def cycle_signal(cfg, db, tg, feed, now):
     soon = news_soon_event(db, now, cfg.news_close_min) if cfg.news_close_mode != "off" else None
     sim_paper(db, tg.send, cs["5m"], a.get("1h"), now, m, soon, price, cfg.news_close_mode)
     open_tr = db.open_trades()
+    sid = None
+    try:
+        sim_shadow(db, cs["5m"], a.get("1h"), now, m)
+        side0, _w0 = find_setup(a, True, "off")
+        if side0:
+            sid = open_shadow(db, now, side0, price, a, m, cfg.min_rr, "busy" if len(open_tr) >= cfg.max_open else "n/a")
+    except Exception as e:
+        print("ไม้เงามีปัญหา (ข้ามไป ไม่กระทบสัญญาณ):", str(e)[:150])
 
     def sum_r(rows):
         return sum((r["profit"] or 0) / abs(r["entry"] - r["sl0"]) for r in rows if abs(r["entry"] - r["sl0"]) > 0)
@@ -1569,6 +1685,7 @@ def cycle_signal(cfg, db, tg, feed, now):
 
     side, why = find_setup(a, True, cfg.loc_mode)
     if not side:
+        shadow_tag(db, sid, "no-setup")
         db.add_decision("idle", "WAIT", now, price=price, note=why)
         msg = "[%s] 🔍 ไม่เข้า | ทอง %.2f | %s" % (hhmm(now), price, why)
         if blocks:
@@ -1576,12 +1693,14 @@ def cycle_signal(cfg, db, tg, feed, now):
         rep.idle(now, msg)
         return
     if blocks:
+        shadow_tag(db, sid, "blocked")
         db.add_decision("blocked", "WAIT", now, price=price, note=", ".join(blocks))
         rep.idle(now, "[%s] ⛔ เจอจังหวะ %s แต่ไม่แจ้งเข้า | ทอง %.2f | %s" % (hhmm(now), side, price, ", ".join(blocks)))
         return
 
     last_ai = float(db.sget("last_ai_ts", "0"))
     if time.time() - last_ai < 15 * 60 and db.sget("last_ai_side") == side and db.sget("last_ai_action") == "WAIT":
+        shadow_tag(db, sid, "WAIT")
         rep.idle(now, "[%s] 🤔 ไม่เข้า | ทอง %.2f | เพิ่งให้ AI ดู %s ไปแล้วและตอบ WAIT รอสัญญาณที่เปลี่ยนไปก่อน" % (hhmm(now), price, side))
         return
 
@@ -1605,6 +1724,7 @@ def cycle_signal(cfg, db, tg, feed, now):
         obj = parse_json(text)
     except Exception as e:
         note = "AI ใช้ไม่ได้/ตอบผิดรูปแบบ จึงไม่เดา ไม่เข้า (%s)" % str(e)[:120]
+        shadow_tag(db, sid, "error")
         db.add_decision("ai_error", "WAIT", now, price=price, note=note)
         rep.idle(now, "[%s] ⚠️ เจอจังหวะ %s แต่ไม่แจ้งเข้า | %s" % (hhmm(now), side, note))
         return
@@ -1631,6 +1751,7 @@ def cycle_signal(cfg, db, tg, feed, now):
     finally:
         cfg.min_rr = old_rr
     nb, nr = dec.get("news_bias", "NEUTRAL"), dec.get("news_risk", "LOW")
+    shadow_tag(db, sid, "APPROVE" if ok else ("WAIT" if dec["action"] == "WAIT" else "guard"))
     if not ok:
         why_no = dec["reject"] or reason
         db.add_decision("ai_wait" if dec["action"] == "WAIT" else "guard", "WAIT", now, price=price, prob=dec["prob"],
@@ -2492,6 +2613,8 @@ def selftest():
             assert len(db.open_trades()) == 1
             cycle_signal(cfgx, db, tgs, FakeFeed(), nowc)
             assert any("รอผลไม้" in x for x in tgs.out), tgs.out
+            shw = db.con.execute("SELECT * FROM shadow").fetchall()
+            assert len(shw) == 1 and shw[0]["ai"] == "APPROVE", [dict(x) for x in shw]
             db.close()
     finally:
         g.update(saved)
@@ -2523,6 +2646,29 @@ def selftest():
     assert 0 < len(t_news) <= n_all
     assert os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_history.csv"))
     assert len(load_news_history()) > 50
+    # ไม้เงา
+    with tempfile.TemporaryDirectory() as td:
+        db = DB(os.path.join(td, "sh.db"))
+        aA = {"5m": {"atr": 1.0, "low20": 98.0, "high20": 103.0, "close": 100.0, "ema20": 100.0, "macd_hist": -0.1,
+                     "macd_prev": 0.1, "pv_hi": 100.3, "pv_lo": 95.0, "leg_hi": 104.0, "leg_lo": 96.0, "down_leg": True,
+                     "last": [[99.5, 100.6, 99.4, 99.6]] * 6},
+              "1h": {"atr": 6.0, "ema20": 90.0, "ema50": 85.0}}
+        mb = PROFILES["base"]
+        lv = shadow_levels("SELL", 100.0, aA, mb, 1.5)
+        assert lv and abs(lv[0] - 102.5) < 1e-9 and abs(lv[1] - 96.25) < 1e-9, lv
+        t0 = datetime(2026, 12, 23, 5, 0, tzinfo=UTC)
+        sid_ = open_shadow(db, t0, "SELL", 100.0, aA, mb, 1.5, "n/a")
+        assert sid_ and open_shadow(db, t0, "SELL", 100.0, aA, mb, 1.5, "n/a") is None   # ทีละไม้
+        shadow_tag(db, sid_, "APPROVE")
+        row = db.con.execute("SELECT * FROM shadow").fetchone()
+        assert row["ai"] == "APPROVE" and row["loc_reject"] == 1 and row["loc_swing"] == 1
+        cs_ = [cndl("2026-12-23T05:05:00Z", 100, 100.5, 97, 97.5), cndl("2026-12-23T05:10:00Z", 97.5, 98, 95.0, 95.5)]
+        sim_shadow(db, cs_, None, t0 + timedelta(minutes=15), mb)
+        row = db.con.execute("SELECT * FROM shadow").fetchone()
+        assert row["status"] == "closed" and abs(row["r"] - 1.5) < 1e-6 and row["reason"] == "TP", dict(row)
+        txt_ = shadow_text(db)
+        assert "AI อนุมัติ" in txt_ and "+1.50R" in txt_ and "น้อยกว่า 30" in txt_, txt_
+        db.close()
     # ส่งแบบเงียบ
     global http
     _h, sent_ = http, []
