@@ -20,6 +20,7 @@ import math
 import time
 import sqlite3
 import traceback
+import ssl
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -100,6 +101,30 @@ class Cfg:
 # ----------------------------------------------------------------------------
 # HTTP
 # ----------------------------------------------------------------------------
+_CTX = []
+
+
+def ssl_ctx():
+    """ตรวจใบรับรอง HTTPS ตามปกติ (ไม่ปิดการตรวจ) และเสริม certifi/CA_BUNDLE ถ้ามี
+    แก้อาการ CERTIFICATE_VERIFY_FAILED ของ Windows ที่ขาด root cert บางตัว"""
+    if not _CTX:
+        ctx = ssl.create_default_context()
+        ca = os.environ.get("CA_BUNDLE", "").strip()
+        if not ca:
+            try:
+                import certifi
+                ca = certifi.where()
+            except Exception:
+                ca = ""
+        if ca:
+            try:
+                ctx.load_verify_locations(cafile=ca)
+            except Exception as e:
+                print("โหลดใบรับรองเสริมไม่ได้:", str(e)[:100])
+        _CTX.append(ctx)
+    return _CTX[0]
+
+
 def http(method, url, headers=None, body=None, timeout=25, retries=2):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     h = {"User-Agent": "Mozilla/5.0 (aigoldbot)", "Accept": "application/json"}
@@ -111,7 +136,7 @@ def http(method, url, headers=None, body=None, timeout=25, retries=2):
     for i in range(retries + 1):
         try:
             req = urllib.request.Request(url, data=data, headers=h, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx()) as r:
                 raw = r.read().decode("utf-8", "replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as e:
@@ -636,7 +661,7 @@ def fetch_headlines(db, now, max_items=8):
     for url in NEWS_FEEDS:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (aigoldbot)"})
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.urlopen(req, timeout=15, context=ssl_ctx()) as r:
                 raw = r.read(2000001)
             items += parse_rss(raw, now)
         except Exception as e:
@@ -1496,7 +1521,10 @@ def sim_paper(db, send, cs5, a1h, now, m=None, soon=None, price=None, close_mode
         px, reason = None, ""
         for k, c in enumerate(cs5):
             stt = _pt(c["time"])
-            if stt < t_open or (last_dt and stt <= last_dt):
+            if stt < t_open:
+                continue
+            if last_dt and stt <= last_dt:
+                st_feed(st, c)
                 continue
             mom = False
             if m.mom_r:
@@ -1592,7 +1620,10 @@ def sim_shadow(db, cs5, a1h, now, m):
         px, reason = None, ""
         for k, c in enumerate(cs5):
             stt = _pt(c["time"])
-            if stt < t_open or (last_dt and stt <= last_dt):
+            if stt < t_open:
+                continue
+            if last_dt and stt <= last_dt:
+                st_feed(st, c)
                 continue
             mom = mom_flag(side, analyze(cs5[max(0, k - 199):k + 1])) if m.mom_r else False
             res = step_trade(st, c, m, mom, atr1h)
@@ -2103,6 +2134,77 @@ def fetch_feed_remote():
     return http("GET", url, h, timeout=30, retries=1)
 
 
+def exec_heartbeat(url):
+    """ping ไปบริการเฝ้าระวังฟรี (เช่น healthchecks.io) ทุกรอบ ถ้าเงียบเกินเวลา บริการนั้นจะแจ้งเตือนเอง
+    ใช้ได้กับกรณีคอมดับ/เน็ตหลุด/โปรแกรมค้าง ที่ตัวมันเองส่งข้อความไม่ได้"""
+    if not url:
+        return False
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "aigoldbot"})
+        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx()) as r:
+            r.read(64)
+        return True
+    except Exception:
+        return False
+
+
+def exec_health(db, link, send):
+    """แจ้งเมื่อสถานะ MT5 เปลี่ยน: ปุ่ม Algo Trading ถูกปิด / terminal หลุดเซิร์ฟเวอร์ / กลับมาปกติ"""
+    ti = link.mt5.terminal_info()
+    if ti is None:
+        return None
+    if not getattr(ti, "connected", True):
+        state = "disc"
+    elif not getattr(ti, "trade_allowed", True):
+        state = "noalgo"
+    else:
+        state = "ok"
+    prev = db.sget("exec_health", "ok")
+    if state != prev:
+        db.sset("exec_health", state)
+        if state == "noalgo":
+            send("⛔ ปุ่ม Algo Trading ใน MT5 ถูกปิด ตัวส่งออเดอร์ส่งคำสั่งไม่ได้ (ไม้ที่เปิดอยู่ยังมี SL/TP ที่โบรกเกอร์คุม) กดให้เป็นสีเขียวอีกครั้ง")
+        elif state == "disc":
+            send("⛔ MT5 ไม่ได้เชื่อมต่อกับเซิร์ฟเวอร์โบรกเกอร์ (เช็กเน็ตหรือสถานะมุมขวาล่างของ MT5)")
+        else:
+            send("✅ MT5 กลับมาปกติ (เชื่อมต่อแล้ว และ Algo Trading เปิดอยู่)")
+    return state
+
+
+_STOP_SENT = [False]
+
+
+def install_stop_alert(send):
+    """ส่งข้อความเมื่อโปรแกรมถูกปิด (กด X ที่หน้าต่าง, Ctrl+C, ปิดเครื่อง/ล็อกเอาต์) ปิดด้วยการดับไฟ/เน็ตหลุดใช้ heartbeat แทน"""
+    def notify(reason):
+        if _STOP_SENT[0]:
+            return
+        _STOP_SENT[0] = True
+        try:
+            send("⛔ ตัวส่งออเดอร์ MT5 หยุดทำงาน (%s) ไม้จริงที่เปิดอยู่ยังมี SL/TP ที่โบรกเกอร์คุม แต่จะไม่เลื่อน SL/ปิดตามบอทจนกว่าจะเปิดใหม่" % reason)
+        except Exception:
+            pass
+    import atexit
+    atexit.register(notify, "ปิดโปรแกรม")
+    if os.name == "nt":
+        try:
+            import ctypes
+            handler_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+            names = {0: "กด Ctrl+C", 1: "Ctrl+Break", 2: "ปิดหน้าต่าง", 5: "ล็อกเอาต์", 6: "ปิดเครื่อง"}
+
+            def _h(ev):
+                notify(names.get(ev, "ถูกปิด"))
+                return 0
+            _KEEP.append(handler_t(_h))
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(_KEEP[-1], 1)
+        except Exception as e:
+            print("ติดตั้งตัวแจ้งตอนปิดไม่สำเร็จ:", str(e)[:100])
+    return notify
+
+
+_KEEP = []
+
+
 def executor_main():
     """รันบนเครื่อง Windows ที่เปิด MT5: python bot.py executor  (สัญญาณยังมาจากบอทบน GitHub เหมือนเดิม)"""
     global EXEC
@@ -2113,6 +2215,8 @@ def executor_main():
     poll = max(30, int(env_f("EXEC_POLL_S", 90)))
     link = None
     print("ตัวส่งออเดอร์ MT5 เริ่มทำงาน ตรวจฟีดทุก %d วินาที" % poll)
+    hb_url = env("HEARTBEAT_URL")
+    install_stop_alert(tg.send)
     while True:
         try:
             if link is not None and link.mt5.account_info() is None:
@@ -2134,7 +2238,9 @@ def executor_main():
                 ai = link.mt5.account_info()
                 tg.send("✅ ตัวส่งออเดอร์ MT5 เชื่อมต่อแล้ว (บัญชี %s | Equity %.2f %s | เพดานล็อต %s) สัญญาณยังมาจากบอทบน GitHub" % (
                     link.kind(), float(ai.equity), ai.currency, cfg.mt5_max_lots))
+            exec_health(db, link, tg.send)
             exec_sync(cfg, db, fetch_feed_remote(), datetime.now(UTC), tg.send)
+            exec_heartbeat(hb_url)
         except Exception as e:
             traceback.print_exc()
             if time.time() - float(db.sget("exec_ex_ts", "0")) > 1800:
@@ -2394,12 +2500,13 @@ class Mgmt:
     """ชุดกฎจัดการไม้: เลื่อน SL (ลดความเสี่ยง/ล็อกกำไร), ปิดเอากำไรเมื่อโมเมนตัมกลับทิศ, ปรับระยะ TP"""
 
     def __init__(self, name, desc="", be_r=1.0, be_lock=0.1, stage_r=None, stage_loss=0.5, mom_r=None,
-                 rr=None, tp_cap=None, min_rr=None):
+                 rr=None, tp_cap=None, min_rr=None, struct_r=None, struct_buf=0.15):
         self.name, self.desc = name, desc
         self.be_r, self.be_lock = be_r, be_lock          # ถึง be_r เท่าของ R -> ย้าย SL ไปเหนือจุดเข้า be_lock R
         self.stage_r, self.stage_loss = stage_r, stage_loss  # ถึง stage_r -> ลดความเสี่ยงเหลือ stage_loss R (ยังไม่ถึงจุดเข้า)
         self.mom_r = mom_r                                # กำไร >= mom_r R และโมเมนตัม 5 นาทีกลับทิศ -> ปิดเอากำไร
         self.rr, self.tp_cap, self.min_rr = rr, tp_cap, min_rr
+        self.struct_r, self.struct_buf = struct_r, struct_buf  # ถึง struct_r -> เลื่อน SL ไปหลังจุดกลับตัว (swing) ล่าสุดที่อยู่ฝั่งกำไร
 
 
 PROFILES = {p.name: p for p in [
@@ -2413,6 +2520,10 @@ PROFILES = {p.name: p for p in [
     Mgmt("stage_mom", "ลดความเสี่ยงเป็นขั้น + ปิดเอากำไรเมื่อโมเมนตัมกลับทิศ",
          stage_r=0.8, stage_loss=0.5, be_r=1.5, be_lock=0.2, mom_r=0.8),
     Mgmt("cap", "จำกัดระยะ TP ไม่เกิน 1 เท่าของ ATR(1 ชม.)", tp_cap=1.0, min_rr=1.0),
+    Mgmt("struct", "เลื่อน SL ตามโครงสร้างราคา: ถึง 1R แล้วย้ายไปหลังจุดกลับตัวล่าสุดที่อยู่ฝั่งกำไร ถ้ายังไม่มีจุดแบบนั้นคง SL เดิม (ไม่ดึงมาที่ทุนเป๊ะ)",
+         be_r=None, struct_r=1.0),
+    Mgmt("struct_be", "ตามโครงสร้างราคาที่ 1R + ถ้าไปถึง 1.5R ยังไม่มีจุดกลับตัวให้เกาะ ค่อยล็อกเหนือทุน 0.1R",
+         be_r=1.5, struct_r=1.0),
     Mgmt("scalp_fast", "สกัลป์เร็ว: RR 1.2 ล็อกเร็ว ปิดเมื่อโมเมนตัมกลับทิศ",
          stage_r=0.6, stage_loss=0.4, be_r=1.0, be_lock=0.3, mom_r=0.6, rr=1.2, min_rr=1.2),
 ]}
@@ -2445,6 +2556,35 @@ def profile_levels(prof, side, entry, sl_dist, atr1h, default_rr, tp_dist_in=Non
     return (entry + tp_dist if side == "BUY" else entry - tp_dist), tp_dist
 
 
+def st_feed(st, bar):
+    """จดแท่งราคาตั้งแต่เข้าไม้ และกำไรสูงสุดที่เคยไปถึง (ใช้กับกฎเลื่อน SL ตามโครงสร้าง)"""
+    h = st.setdefault("hist", [])
+    h.append(bar)
+    if len(h) > 80:
+        del h[0]
+    gain = (bar["high"] - st["entry"]) if st["side"] == "BUY" else (st["entry"] - bar["low"])
+    if gain > st.get("mfe", 0.0):
+        st["mfe"] = gain
+
+
+def struct_sl(st, buf_r):
+    """SL ตามโครงสร้าง: จุดกลับตัว (swing) ล่าสุดที่ยืนยันแล้ว (ต่ำ/สูงกว่าแท่งข้างๆ 2 แท่งทั้งสองฝั่ง) หลังเข้าไม้
+    BUY = swing low - buf, SELL = swing high + buf  คืน None ถ้ายังไม่มี หรือถ้า SL นั้นยังอยู่ฝั่งขาดทุนของจุดเข้า"""
+    h = st.get("hist") or []
+    buy = st["side"] == "BUY"
+    buf = buf_r * st["R"]
+    for p in range(len(h) - 3, 1, -1):
+        if buy:
+            if h[p]["low"] < min(h[p - 2]["low"], h[p - 1]["low"], h[p + 1]["low"], h[p + 2]["low"]):
+                cand = h[p]["low"] - buf
+                return cand if cand >= st["entry"] else None
+        else:
+            if h[p]["high"] > max(h[p - 2]["high"], h[p - 1]["high"], h[p + 1]["high"], h[p + 2]["high"]):
+                cand = h[p]["high"] + buf
+                return cand if cand <= st["entry"] else None
+    return None
+
+
 def step_trade(st, bar, m, mom_against=False, atr1h=None):
     """ประมวลผลไม้ 1 แท่ง: คืน (ราคาออก, เหตุผล) หรือ None. ถ้าเลื่อน SL จะใส่ st['moved']=(sl ใหม่, กำไรกี่ R)
     ถ้าแตะ SL และ TP ในแท่งเดียวกัน นับว่า SL ก่อน"""
@@ -2453,6 +2593,7 @@ def step_trade(st, bar, m, mom_against=False, atr1h=None):
     hi, lo, op, cl = bar["high"], bar["low"], bar["open"], bar["close"]
     cur = st["sl"]
     st["moved"] = None
+    st_feed(st, bar)
     if (buy and op <= cur) or ((not buy) and op >= cur):
         return op, "SL (ราคากระโดด)"
     if (buy and lo <= cur) or ((not buy) and hi >= cur):
@@ -2466,13 +2607,17 @@ def step_trade(st, bar, m, mom_against=False, atr1h=None):
             cands.append(entry - m.stage_loss * R if buy else entry + m.stage_loss * R)
         if m.be_r and gain >= m.be_r * R:
             cands.append(entry + m.be_lock * R if buy else entry - m.be_lock * R)
+        if m.struct_r and st.get("mfe", 0.0) >= m.struct_r * R:
+            ss = struct_sl(st, m.struct_buf)
+            if ss is not None:
+                cands.append(ss)
         if st.get("trail") and atr1h and gain >= 2.0 * R:
             cands.append(hi - 1.5 * atr1h if buy else lo + 1.5 * atr1h)
         if cands:
             new = max(cands) if buy else min(cands)
             if (buy and new > cur + 0.02) or ((not buy) and new < cur - 0.02):
                 st["sl"] = new
-                st["moved"] = (new, gain / R)
+                st["moved"] = (new, max(gain, st.get("mfe", 0.0)) / R)
         if m.mom_r and mom_against:
             pr = (cl - entry) if buy else (entry - cl)
             if pr >= m.mom_r * R:
@@ -3541,6 +3686,70 @@ def selftest():
     for lm_ in ("swing", "reject", "both"):
         for t in bt.run(True, 1.5, 0.3, prof=PROFILES["base"], loc=lm_):
             assert math.isfinite(t["r"])
+
+    # ---- ตัวแจ้งเตือนสถานะตัวส่งออเดอร์ ----
+    import types as _t3
+    dbh = DB(":memory:")
+    msgs_h = []
+    ln = _t3.SimpleNamespace(mt5=_t3.SimpleNamespace(terminal_info=lambda: _t3.SimpleNamespace(connected=True, trade_allowed=True)))
+    assert exec_health(dbh, ln, msgs_h.append) == "ok" and msgs_h == []
+    ln.mt5.terminal_info = lambda: _t3.SimpleNamespace(connected=True, trade_allowed=False)
+    assert exec_health(dbh, ln, msgs_h.append) == "noalgo" and "Algo Trading" in msgs_h[-1]
+    exec_health(dbh, ln, msgs_h.append)
+    assert len(msgs_h) == 1                                   # สถานะเดิมไม่แจ้งซ้ำ
+    ln.mt5.terminal_info = lambda: _t3.SimpleNamespace(connected=False, trade_allowed=True)
+    assert exec_health(dbh, ln, msgs_h.append) == "disc" and "ไม่ได้เชื่อมต่อ" in msgs_h[-1]
+    ln.mt5.terminal_info = lambda: _t3.SimpleNamespace(connected=True, trade_allowed=True)
+    assert exec_health(dbh, ln, msgs_h.append) == "ok" and "กลับมาปกติ" in msgs_h[-1]
+    assert ssl_ctx() is ssl_ctx()
+    assert exec_heartbeat("") is False
+    assert exec_heartbeat("http://127.0.0.1:1/x") is False      # ต่อไม่ได้ ต้องไม่ error
+    sent_stop = []
+    _STOP_SENT[0] = False
+    nf = install_stop_alert(sent_stop.append)
+    nf("ทดสอบ"); nf("ทดสอบ")
+    assert len(sent_stop) == 1 and "หยุดทำงาน" in sent_stop[0]   # แจ้งครั้งเดียว
+    _STOP_SENT[0] = True                                        # กัน atexit ส่งจริงตอนจบเทสต์
+
+    # ---- เลื่อน SL ตามโครงสร้าง (struct) ----
+    sm = PROFILES["struct"]
+    def bars(rows):
+        return [{"open": o, "high": h, "low": l, "close": c} for o, h, l, c in rows]
+    # SELL เข้า 100 SL 104 (R=4) ถึง 1R ที่แท่ง 5 และมี swing high 99.2 ยืนยันแล้ว -> SL = 99.2+0.6 = 99.8
+    st = {"side": "SELL", "entry": 100.0, "R": 4.0, "sl0": 104.0, "sl": 104.0, "tp": 92.0}
+    seq = bars([(100.2, 100.8, 99.0, 99.2), (99.2, 98.9, 97.5, 97.8), (97.8, 98.6, 96.8, 97.0),
+                (97.0, 99.2, 97.3, 98.0), (98.0, 98.4, 95.9, 96.0), (96.0, 98.0, 95.5, 96.5)])
+    seq[1]["high"] = 98.9; seq[1]["open"] = 99.2
+    got = None
+    for b in seq:
+        r = step_trade(st, b, sm)
+        assert r is None, r
+        if st["moved"]:
+            got = st["moved"]
+    assert got and abs(got[0] - 99.8) < 1e-6 and abs(st["sl"] - 99.8) < 1e-6, (got, st["sl"])
+    # swing high อยู่เหนือจุดเข้า -> ไม่เลื่อน (คง SL เดิม ไม่ดึงมาที่ทุน)
+    st = {"side": "SELL", "entry": 100.0, "R": 4.0, "sl0": 104.0, "sl": 104.0, "tp": 92.0}
+    seq = bars([(100.2, 100.5, 99.0, 99.2), (99.2, 100.0, 97.5, 97.8), (97.8, 101.0, 96.8, 97.0),
+                (97.0, 100.2, 97.3, 98.0), (98.0, 99.0, 95.9, 96.0), (96.0, 98.0, 95.5, 96.5)])
+    for b in seq:
+        assert step_trade(st, b, sm) is None
+        assert st["moved"] is None, st["moved"]
+    assert st["sl"] == 104.0
+    # BUY สมมาตร: เข้า 100 SL 96 swing low 100.8 -> SL = 100.8-0.6 = 100.2
+    st = {"side": "BUY", "entry": 100.0, "R": 4.0, "sl0": 96.0, "sl": 96.0, "tp": 108.0}
+    seq = bars([(99.8, 101.0, 99.2, 100.8), (100.8, 102.5, 101.1, 102.2), (102.2, 103.2, 101.4, 103.0),
+                (103.0, 102.7, 100.8, 102.0), (102.0, 104.1, 101.6, 104.0), (104.0, 104.5, 102.0, 103.5)])
+    seq[0]["low"] = 99.2
+    got = None
+    for b in seq:
+        assert step_trade(st, b, sm) is None
+        if st["moved"]:
+            got = st["moved"]
+    assert got and abs(st["sl"] - 100.2) < 1e-6, (got, st["sl"])
+    # โปรไฟล์ struct ต้องรันบน backtest สังเคราะห์ได้
+    for pn in ("struct", "struct_be"):
+        for t in bt.run(True, 1.5, 0.3, prof=PROFILES[pn]):
+            assert math.isfinite(t["r"]) and t["r"] > -3.0, t
     print("ALL TESTS OK")
 
 
